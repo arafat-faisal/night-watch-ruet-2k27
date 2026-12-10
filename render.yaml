@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: night-watch-ruet-2k27
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: COMPILER_MODE
+        value: llm_first
+      - key: PYTHON_VERSION
+        value: 3.11.11

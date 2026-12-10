@@ -619,12 +619,12 @@ def _parse_condition_tree(cond_text: str) -> tuple[Optional[dict[str, Any]], boo
 
     protected, store = _protect_quotes_and_parens(raw)
 
-    # Negation wrapper: "it is not the case that ..."
+    # Negation wrapper: only wrap whole clause if no outer ", and " / ", or " follows
     m_not = re.match(r"^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$", protected, re.I | re.S)
-    if m_not:
+    if m_not and not re.search(r",\s+(?:and|or)\s+", m_not.group(1), re.I):
         inner, ok = _parse_condition_tree(_restore(m_not.group(1), store))
         if inner is not None:
-            return {"not": inner}, ok
+            return {"not": inner}, False  # Route negated rules to LLM verify in hybrid mode
         return None, False
 
     # Explicit group prefixes:
@@ -662,21 +662,21 @@ def _parse_condition_tree(cond_text: str) -> tuple[Optional[dict[str, Any]], boo
             all_ok = all_ok and ok
         return {"any": children}, all_ok
 
-    # "either A or B" (top-level, only when no top-level ", and " follows)
+    # "either A or B" (only when no outer ", and " or "and on top of" follows)
     m_either = re.match(r"^either\s+(.+?)\s+or\s+(.+)$", protected, re.I | re.S)
-    if m_either and not re.search(r"\band\s+on\s+top\s+of\b", protected, re.I):
+    if m_either and not re.search(r"(?:,\s+and\s+|\band\s+on\s+top\s+of\b)", protected, re.I):
         a_node, a_ok = _parse_condition_tree(_restore(m_either.group(1), store))
         b_node, b_ok = _parse_condition_tree(_restore(m_either.group(2), store))
         if a_node is not None and b_node is not None:
-            return {"any": [a_node, b_node]}, (a_ok and b_ok)
+            return {"any": [a_node, b_node]}, False  # Complex grouping -> verify via LLM in hybrid
 
-    # "both A and B" (top-level)
+    # "both A and B" (only when no outer ", or " follows)
     m_both = re.match(r"^both\s+(.+?)\s+and\s+(.+)$", protected, re.I | re.S)
-    if m_both:
+    if m_both and not re.search(r",\s+or\s+", protected, re.I):
         a_node, a_ok = _parse_condition_tree(_restore(m_both.group(1), store))
         b_node, b_ok = _parse_condition_tree(_restore(m_both.group(2), store))
         if a_node is not None and b_node is not None:
-            return {"all": [a_node, b_node]}, (a_ok and b_ok)
+            return {"all": [a_node, b_node]}, False  # Complex grouping -> verify via LLM in hybrid
 
     # Top-level ", or " between two clauses
     if ", or " in protected.lower() and not re.match(r"^either\b", protected, re.I):
@@ -782,5 +782,30 @@ def parse_rule_deterministic(raw_rule: dict[str, Any]) -> DeterministicParseResu
     except Exception as exc:
         return DeterministicParseResult(None, "failed", [f"AST validation failed: {exc}"])
 
-    confidence = "high" if tree_confident else "low"
+    # Conservative hybrid confidence gate:
+    # Only single-leaf or flat single-operator ALL rules with zero ambiguous grouping/boolean keywords
+    # get confidence="high". Any nested/mixed/negated/spoken-group rule gets confidence="low"
+    # so hybrid mode verifies it with Gemini (while keeping rule_obj as exact offline fallback).
+    protected_cond, _ = _protect_quotes_and_parens(cond_text)
+    has_complex_syntax = bool(re.search(
+        r"\b(?:either|both|not\s+the\s+case|any\s+(?:one\s+)?of\s+these|all\s+of\s+these|things\s+(?:come\s+together|hold|are\s+true)|on\s+top\s+of|empty\s+list)\b",
+        protected_cond,
+        re.I,
+    ))
+    has_or = bool(re.search(r"\bor\b", protected_cond, re.I))
+    has_and = bool(re.search(r"\band\b", protected_cond, re.I))
+    has_mixed_bool = has_or and has_and
+
+    def _is_flat_ast(node: dict[str, Any]) -> bool:
+        if "fact" in node:
+            return True
+        if "all" in node:
+            return all(isinstance(c, dict) and "fact" in c for c in node["all"])
+        return False
+
+    if not tree_confident or has_complex_syntax or has_mixed_bool or not _is_flat_ast(when_ast):
+        confidence = "low"
+        notes.append("Complex/nested boolean structure routed for Tier-2 LLM verification")
+    else:
+        confidence = "high"
     return DeterministicParseResult(rule_obj, confidence, notes)

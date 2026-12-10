@@ -1,4 +1,4 @@
-﻿"""Declarative engine for all 8 built-in facts and 49 historical features."""
+"""Declarative engine for all 8 built-in facts and 49 historical features."""
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -128,6 +128,8 @@ def compute_builtin_fact(
             return None
         best_past: Optional[HistoryEvent] = None
         for past in session.history:
+            if past.ts_epoch > ts_epoch:
+                continue
             if past.event_type != "BENEFICIARY_ADD":
                 continue
             p_cust = (past.payload.get("customer") or {}).get("id")
@@ -154,9 +156,10 @@ def compute_feature(
         return None
 
     if spec.agg in ("mins_since", "latest_field"):
-        # Select matching historical event with greatest (ts_epoch, seq)
         best_past: Optional[HistoryEvent] = None
         for past in session.history:
+            if past.ts_epoch > ts_epoch:
+                continue
             if past.event_type not in spec.event_types:
                 continue
             p_key = get_nested(past.payload, spec.key_path)
@@ -178,7 +181,6 @@ def compute_feature(
     window_start = ts_epoch - (spec.window_mins * 60)
 
     candidates: list[dict[str, Any]] = []
-    # Scan full history without assuming strict timestamp monotonicity across seq
     for past in session.history:
         if past.ts_epoch < window_start or past.ts_epoch > ts_epoch:
             continue

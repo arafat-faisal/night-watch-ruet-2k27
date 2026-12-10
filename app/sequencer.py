@@ -1,4 +1,4 @@
-﻿"""Per-session out-of-order sequencer, anchored 1500ms gap timer, and idempotency engine."""
+"""Per-session out-of-order sequencer, anchored 1500ms gap timer, and idempotency engine."""
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +31,7 @@ class NightWatchEngine:
 
     async def handle_event(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         t0 = time.monotonic()
-        deadline = t0 + 7.4
+        deadline = t0 + 7.7
         # Step A: Stateless validation (400 errors NEVER mutate state or consume seq)
         ts_dt = validate_event(payload, self.sessions)
 
@@ -60,6 +60,18 @@ class NightWatchEngine:
             latency_ms=latency_ms,
         )
         return status, body
+
+    async def _await_with_deadline(
+        self, fut: asyncio.Future, deadline: float
+    ) -> tuple[int, dict[str, Any]]:
+        """Await a shielded sequencer future without exceeding HTTP SLA; never cancels underlying work."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return 504, {"error": "REQUEST_TIMEOUT"}
+        try:
+            return await asyncio.wait_for(asyncio.shield(fut), timeout=remaining)
+        except asyncio.TimeoutError:
+            return 504, {"error": "REQUEST_TIMEOUT"}
 
     async def _handle_session_start(
         self,
@@ -92,7 +104,7 @@ class NightWatchEngine:
                 }
 
                 raw_rules = cfg["rules"]
-                budget_s = max(0.5, min(6.2, deadline - time.monotonic()))
+                budget_s = max(0.0, min(5.8, (deadline - 0.5) - time.monotonic()))
                 try:
                     compiled_rs = await self.compiler.compile_ruleset(raw_rules, timeout_budget_s=budget_s)
                     status = 200
@@ -161,7 +173,7 @@ class NightWatchEngine:
         if existing is not None:
             if existing.canonical_payload != canon:
                 return 409, {"error": "PAYLOAD_MISMATCH"}
-            return await asyncio.shield(existing.future)
+            return await self._await_with_deadline(existing.future, deadline)
 
         # 3. Stale seq check (night already moved past seq without processing it)
         if seq < session.next_seq:
@@ -179,7 +191,7 @@ class NightWatchEngine:
         )
         session.buffer[seq] = entry
         self._schedule_pump(session)
-        return await asyncio.shield(fut)
+        return await self._await_with_deadline(fut, deadline)
 
     def _cancel_gap_timer(self, session: SessionState) -> None:
         if session.gap_timer_handle is not None:
@@ -251,7 +263,6 @@ class NightWatchEngine:
                 try:
                     status, body = await self._execute_sequenced_event(session, entry)
                 except Exception as exc:
-                    # Roll back any partial mutation cleanly
                     session.accounts = snap_accounts
                     session.open_holds = snap_holds
                     session.confirmed_fraud_payees = snap_fraud
@@ -299,7 +310,8 @@ class NightWatchEngine:
         compiled_update = None
         if etype == "RULES_UPDATE":
             elapsed = time.monotonic() - entry.arrived_monotonic
-            budget_s = max(0.5, min(6.2, 7.2 - elapsed))
+            # Zero floor: if HTTP deadline budget is exhausted, skip LLM and use deterministic fallback immediately
+            budget_s = max(0.0, min(5.8, 7.0 - elapsed))
             try:
                 compiled_update = await self.compiler.compile_ruleset(
                     payload["rules"], timeout_budget_s=budget_s

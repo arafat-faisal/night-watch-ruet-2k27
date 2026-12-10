@@ -338,3 +338,97 @@ class TestRedTeamRemediations(unittest.TestCase):
             self.assertEqual(b4["decision"], "HOLD")
 
         asyncio.run(run())
+
+
+class TestMultiAIRedTeamFixes(unittest.TestCase):
+    def test_grok_nested_either_not_both_precedence_and_confidence_gate(self):
+        from app.compiler.deterministic import parse_rule_deterministic
+
+        g1 = parse_rule_deterministic({
+            "id": "G1", "priority": 10, "enabled": True,
+            "text": "If either the amount is at least 50000 Taka or the account has already sent 1 or more outgoing payments in the 10 minutes before this one, and the customer's SIM was swapped 60 minutes ago or less, then decline it as an account takeover, freeze the account, and don't check any further rules.",
+        })
+        self.assertIsNotNone(g1.rule)
+        self.assertEqual(g1.confidence, "low")
+        self.assertEqual(g1.rule.when, {
+            "all": [
+                {"any": [
+                    {"fact": "event.amount", "op": "gte", "value": 50000},
+                    {"fact": "f.out_count_10m", "op": "gte", "value": 1},
+                ]},
+                {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
+            ]
+        })
+
+        g3 = parse_rule_deterministic({
+            "id": "G3", "priority": 10, "enabled": True,
+            "text": "If it is not the case that the event was made from the customer's home city, and the amount is 50000 Taka or more, hold it for the analysts as an account takeover, and keep checking the rest.",
+        })
+        self.assertIsNotNone(g3.rule)
+        self.assertEqual(g3.confidence, "low")
+        self.assertEqual(g3.rule.when, {
+            "all": [
+                {"not": {"fact": "txn.geo_is_home", "op": "eq", "value": True}},
+                {"fact": "event.amount", "op": "gte", "value": 50000},
+            ]
+        })
+
+        g4 = parse_rule_deterministic({
+            "id": "G4", "priority": 10, "enabled": True,
+            "text": "If both the customer's SIM was swapped 60 minutes ago or less and the amount is 50000 Taka or more, or the payee is confirmed as a fraudster, decline it as an account takeover, freeze the account, and don't check any further rules.",
+        })
+        self.assertIsNotNone(g4.rule)
+        self.assertEqual(g4.confidence, "low")
+        self.assertEqual(g4.rule.when, {
+            "any": [
+                {"all": [
+                    {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
+                    {"fact": "event.amount", "op": "gte", "value": 50000},
+                ]},
+                {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True},
+            ]
+        })
+
+        simple = parse_rule_deterministic({
+            "id": "S1", "priority": 10, "enabled": True,
+            "text": "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest.",
+        })
+        self.assertIsNotNone(simple.rule)
+        self.assertEqual(simple.confidence, "high")
+
+    def test_chatgpt_future_timestamp_excluded_from_mins_since_and_beneficiary(self):
+        from datetime import datetime
+        from app.features import compute_all_referenced_facts
+        from app.models import AccountState, CompiledRuleset, HistoryEvent, SessionState
+
+        t_future = datetime.fromisoformat(_ts(22, 30))
+        t_curr = datetime.fromisoformat(_ts(22, 0))
+        sess = SessionState(
+            session_id="S-FUT",
+            night_start=_ts(22, 0), night_end=_ts(4, 0, day=11),
+            hold_capacity_per_hour=5, gap_timeout_ms=1500,
+            accounts={"A-1": AccountState("A-1", "C-1", 50000)},
+            ruleset=CompiledRuleset("V1", "APPROVE", "NONE", []),
+        )
+        sess.history = [
+            HistoryEvent(2, "LOGIN", int(t_future.timestamp()), t_future, {
+                "session_id": "S-FUT", "seq": 2, "type": "LOGIN", "ts": t_future.isoformat(), "received_at": t_future.isoformat(),
+                "customer": _cust("C-1"), "device_id": "D-1", "geo": "Dhaka", "success": False,
+            }),
+            HistoryEvent(3, "BENEFICIARY_ADD", int(t_future.timestamp()), t_future, {
+                "session_id": "S-FUT", "seq": 3, "type": "BENEFICIARY_ADD", "ts": t_future.isoformat(), "received_at": t_future.isoformat(),
+                "customer": _cust("C-1"), "beneficiary": {"account_id": "X-1", "bank": "EBL", "name": "Bob"},
+            }),
+        ]
+        curr_ev = {
+            "session_id": "S-FUT", "seq": 4, "type": "TRANSFER", "ts": t_curr.isoformat(), "received_at": t_curr.isoformat(),
+            "customer": _cust("C-1"), "account_id": "A-1", "amount": 5000, "rail": "NPSB",
+            "device_id": "D-1", "geo": "Dhaka",
+            "counterparty": {"account_id": "X-1", "bank": "EBL", "name": "Bob", "first_seen": None},
+        }
+        vals = compute_all_referenced_facts(
+            {"f.mins_since_fail", "counterparty.mins_since_beneficiary_add"},
+            curr_ev, t_curr, int(t_curr.timestamp()), sess,
+        )
+        self.assertIsNone(vals["f.mins_since_fail"])
+        self.assertIsNone(vals["counterparty.mins_since_beneficiary_add"])

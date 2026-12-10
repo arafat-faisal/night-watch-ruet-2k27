@@ -1,4 +1,4 @@
-﻿"""Unified 3-Layer Rule Compiler Service (Cache -> Deterministic -> Batched Gemini Fallback)."""
+"""Unified 3-Layer Rule Compiler Service (Cache -> Deterministic -> Batched Gemini Fallback)."""
 from __future__ import annotations
 
 import hashlib
@@ -55,7 +55,7 @@ class RuleCompilerService:
 
         for raw_rule in raw_ruleset["rules"]:
             if not raw_rule["enabled"]:
-                # Disabled rules are skipped completely (Rule Language Â§1.2)
+                # Disabled rules are skipped completely (Rule Language §1.2)
                 continue
 
             h = self._text_hash(raw_rule["text"])
@@ -93,7 +93,11 @@ class RuleCompilerService:
 
         # Batch compile all uncertain/LLM-routed rules in ONE single call
         if needs_llm:
-            llm_results = await self.llm.compile_batch(needs_llm, deadline_monotonic=deadline)
+            llm_results = (
+                await self.llm.compile_batch(needs_llm, deadline_monotonic=deadline)
+                if timeout_budget_s > 0.3
+                else {}
+            )
             for raw_rule in needs_llm:
                 rid = raw_rule["id"]
                 h = self._text_hash(raw_rule["text"])

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import time
 from typing import Any
 
@@ -10,6 +11,9 @@ from app.compiler.deterministic import parse_rule_deterministic
 from app.compiler.llm_fallback import GeminiWaterfallCompiler
 from app.models import CompiledRule, CompiledRuleset
 from app.telemetry import telemetry
+
+
+_OUTCOME_WORD_RE = re.compile(r"\b(approve|hold|decline)\b", re.IGNORECASE)
 
 
 class CompilationFailedError(Exception):
@@ -84,6 +88,8 @@ class RuleCompilerService:
                     compiled_by_id[raw_rule["id"]] = det_res.rule
                 else:
                     if self.llm.enabled:
+                        if det_res.rule is None and not _OUTCOME_WORD_RE.search(raw_rule["text"]):
+                            raise CompilationFailedError(f"Unparseable rule {raw_rule['id']}: missing outcome word")
                         needs_llm.append(raw_rule)
                     elif det_res.rule is not None:
                         self._cache[h] = det_res.rule

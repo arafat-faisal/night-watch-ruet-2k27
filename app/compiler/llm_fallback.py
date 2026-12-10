@@ -106,6 +106,7 @@ OUTCOME WORDS:
 - "approve" -> APPROVE, "hold" -> HOLD, "decline" -> DECLINE
 - "as an account takeover" -> ACCOUNT_TAKEOVER, "as mule activity" -> MULE_ACTIVITY, "as a social engineering scam" -> SOCIAL_ENGINEERING_SCAM, "as card testing" -> CARD_TESTING, "as a dormant reactivation" -> DORMANT_REACTIVATION, "with no fraud reason" -> NONE
 - "freeze the account" -> freeze: true (ONLY on DECLINE; otherwise false)
+- If a rule is unparseable gibberish or lacks a valid condition/outcome, return {{"id": "<rule id>", "error": "UNPARSEABLE"}} instead of inventing an AST.
 - "don't check any further rules" -> stop: true; "keep checking the rest" -> stop: false
 
 EXAMPLES:
@@ -232,6 +233,9 @@ class GeminiWaterfallCompiler:
             for item in rules_list:
                 rid = item.get("id") if isinstance(item, dict) else None
                 if rid not in raw_by_id:
+                    continue
+                if item.get("error"):
+                    errors.append(f"{rid}: {item['error']}")
                     continue
                 try:
                     compiled[rid] = validate_and_build_rule(

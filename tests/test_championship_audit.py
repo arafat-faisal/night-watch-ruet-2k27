@@ -300,7 +300,7 @@ class TestChampionshipAudit(unittest.TestCase):
             self.assertEqual(st5, 200)
             self.assertEqual(b5["matched_rules"], ["R-A", "R-B"])
             self.assertEqual(b5["decision"], "DECLINE")
-            self.assertEqual(b5["reason_codes"], ["ACCOUNT_TAKEOVER", "CARD_TESTING"])
+            self.assertEqual(b5["reason_codes"], ["CARD_TESTING"])  # Winning decision is DECLINE (R-B only; R-A was HOLD)
 
         asyncio.run(run())
 

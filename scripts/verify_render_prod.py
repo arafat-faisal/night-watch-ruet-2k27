@@ -54,7 +54,7 @@ async def main():
         print("[PASS] Render late dropped seq=2 -> 409 STALE_SEQ")
 
         # Duplicate seq=3 -> exact replay; altered seq=3 -> 409 PAYLOAD_MISMATCH
-        r3_dup = await c.post("/decide", json=ev3)
+        r3_dup = await c.post("/decide", json=dict(ev3, received_at="2026-12-10T23:59:59+06:00"))
         assert r3_dup.status_code == 200 and r3_dup.json() == r3.json()
         r3_bad = await c.post("/decide", json=dict(ev3, amount=9999))
         assert r3_bad.status_code == 409 and r3_bad.json() == {"error": "PAYLOAD_MISMATCH"}, r3_bad.text

@@ -18,7 +18,7 @@ from app.models import (
     SessionState,
 )
 from app.telemetry import telemetry
-from app.validator import canonical_json, parse_dhaka_ts, validate_event
+from app.validator import canonical_event_payload, parse_dhaka_ts, validate_event
 
 
 class NightWatchEngine:
@@ -38,7 +38,7 @@ class NightWatchEngine:
         session_id: str = payload["session_id"]
         seq: int = payload["seq"]
         etype: str = payload["type"]
-        canon = canonical_json(payload)
+        canon = canonical_event_payload(payload)
 
         if etype == "SESSION_START":
             status, body = await self._handle_session_start(session_id, payload, canon, ts_dt, deadline)

@@ -1,4 +1,4 @@
-﻿"""Stateless strict HTTP 400 validation (never mutates state or consumes seq)."""
+"""Stateless strict HTTP 400 validation (never mutates state or consumes seq)."""
 from __future__ import annotations
 
 import json
@@ -46,6 +46,11 @@ def is_non_empty_str(v: Any) -> bool:
 def canonical_json(obj: Any) -> str:
     """Strict canonical JSON preserving bool vs int distinction."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def canonical_event_payload(obj: dict[str, Any]) -> str:
+    """Canonical JSON for idempotency comparison, excluding top-level received_at (duplicates may have different received_at)."""
+    return canonical_json({k: v for k, v in obj.items() if k != "received_at"})
 
 
 def parse_dhaka_ts(value: Any, field_name: str) -> datetime:
@@ -133,14 +138,10 @@ def _validate_ruleset_structure(rules_obj: Any) -> None:
     rules_list = _require_key(rules_obj, "rules")
     if not isinstance(rules_list, list):
         raise ValidationError(400, "INVALID_FIELD", "rules.rules must be an array")
-    seen_rule_ids: set[str] = set()
     for idx, rule in enumerate(rules_list):
         if not isinstance(rule, dict):
             raise ValidationError(400, "INVALID_FIELD", f"rules[{idx}] must be an object")
-        rid = _require_str(rule, "id")
-        if rid in seen_rule_ids:
-            raise ValidationError(400, "INVALID_FIELD", f"Duplicate rule id: {rid}")
-        seen_rule_ids.add(rid)
+        _require_str(rule, "id")
         _require_int(rule, "priority")
         en = _require_key(rule, "enabled")
         if not is_strict_bool(en):
@@ -148,18 +149,9 @@ def _validate_ruleset_structure(rules_obj: Any) -> None:
         _require_str(rule, "text")
 
 
-def _no_duplicate_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError(f"Duplicate JSON object key: {k}")
-        out[k] = v
-    return out
-
-
 def parse_json_body(raw_bytes: bytes) -> dict[str, Any]:
     try:
-        parsed = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_no_duplicate_object_pairs_hook)
+        parsed = json.loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
         raise ValidationError(400, "MALFORMED_JSON", "Invalid JSON payload") from exc
     if not isinstance(parsed, dict):
@@ -197,14 +189,10 @@ def validate_event(event: dict[str, Any], sessions: dict[str, SessionState]) -> 
         accounts = _require_key(cfg, "accounts")
         if not isinstance(accounts, list):
             raise ValidationError(400, "INVALID_FIELD", "config.accounts must be an array")
-        seen_acc_ids: set[str] = set()
         for idx, acc in enumerate(accounts):
             if not isinstance(acc, dict):
                 raise ValidationError(400, "INVALID_FIELD", f"config.accounts[{idx}] must be an object")
-            aid = _require_str(acc, "account_id")
-            if aid in seen_acc_ids:
-                raise ValidationError(400, "INVALID_FIELD", f"Duplicate account_id: {aid}")
-            seen_acc_ids.add(aid)
+            _require_str(acc, "account_id")
             _require_str(acc, "customer_id")
             _require_int(acc, "balance", min_val=0)
         _validate_ruleset_structure(_require_key(cfg, "rules"))

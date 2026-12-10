@@ -432,3 +432,67 @@ class TestMultiAIRedTeamFixes(unittest.TestCase):
         )
         self.assertIsNone(vals["f.mins_since_fail"])
         self.assertIsNone(vals["counterparty.mins_since_beneficiary_add"])
+
+
+class TestDiscordClarifications(unittest.TestCase):
+    def test_reason_codes_only_from_winning_decision_rules(self):
+        from app.evaluator import evaluate_ruleset
+        from app.models import CompiledRule, CompiledRuleset
+
+        r_approve = CompiledRule("R1", 1, True, {"all": []}, "APPROVE", "NONE", False, False)
+        r_hold = CompiledRule("R2", 2, True, {"all": []}, "HOLD", "ACCOUNT_TAKEOVER", False, False)
+        r_dec1 = CompiledRule("R3", 3, True, {"all": []}, "DECLINE", "MULE_ACTIVITY", False, False)
+        r_dec2 = CompiledRule("R4", 4, True, {"all": []}, "DECLINE", "CARD_TESTING", True, False)
+
+        rs = CompiledRuleset("V1", "APPROVE", "NONE", [r_approve, r_hold, r_dec1, r_dec2])
+        res = evaluate_ruleset(rs, {}, {})
+        self.assertEqual(res.decision, "DECLINE")
+        self.assertEqual(res.matched_rules, ["R1", "R2", "R3", "R4"])
+        self.assertEqual(res.reason_codes, ["MULE_ACTIVITY", "CARD_TESTING"])
+        self.assertTrue(res.should_freeze)
+
+        r_dec_none = CompiledRule("R5", 5, True, {"all": []}, "DECLINE", "NONE", False, False)
+        rs2 = CompiledRuleset("V2", "APPROVE", "NONE", [r_hold, r_dec_none])
+        res2 = evaluate_ruleset(rs2, {}, {})
+        self.assertEqual(res2.decision, "DECLINE")
+        self.assertEqual(res2.matched_rules, ["R2", "R5"])
+        self.assertEqual(res2.reason_codes, ["NONE"])
+
+    def test_duplicate_delivery_allows_different_received_at(self):
+        async def run():
+            eng = NightWatchEngine()
+            start = {
+                "session_id": "S-DUP-REC", "seq": 1, "type": "SESSION_START",
+                "ts": _ts(22, 0), "received_at": _ts(22, 0, 1),
+                "config": {
+                    "night_start": _ts(22, 0), "night_end": _ts(4, 0, day=11),
+                    "hold_capacity_per_hour": 5, "gap_timeout_ms": 1500,
+                    "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}],
+                    "rules": {"version": "V1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+                },
+            }
+            st1, b1 = await eng.handle_event(start)
+            self.assertEqual(st1, 200)
+            st1_dup, b1_dup = await eng.handle_event(dict(start, received_at=_ts(22, 0, 45)))
+            self.assertEqual((st1_dup, b1_dup), (st1, b1))
+
+            tr2 = {
+                "session_id": "S-DUP-REC", "seq": 2, "type": "TRANSFER",
+                "ts": _ts(22, 5, 0), "received_at": _ts(22, 5, 2),
+                "customer": _cust("C-1"), "account_id": "A-1", "amount": 10000, "rail": "NPSB",
+                "device_id": "D-1", "geo": "Dhaka",
+                "counterparty": {"account_id": "X-1", "bank": "EBL", "name": "Payee", "first_seen": None},
+            }
+            st2, b2 = await eng.handle_event(tr2)
+            self.assertEqual((st2, b2["balance_after"]), (200, 40000))
+
+            tr2_dup_later = dict(tr2, received_at=_ts(22, 9, 59))
+            st2_dup, b2_dup = await eng.handle_event(tr2_dup_later)
+            self.assertEqual((st2_dup, b2_dup), (st2, b2))
+            self.assertEqual(eng.sessions["S-DUP-REC"].accounts["A-1"].balance, 40000)
+
+            tr2_diff_ts = dict(tr2, ts=_ts(22, 5, 1), received_at=_ts(22, 9, 59))
+            st2_bad, b2_bad = await eng.handle_event(tr2_diff_ts)
+            self.assertEqual((st2_bad, b2_bad), (409, {"error": "PAYLOAD_MISMATCH"}))
+
+        asyncio.run(run())

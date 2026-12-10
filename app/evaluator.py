@@ -152,9 +152,11 @@ def evaluate_ruleset(
     # Severity precedence: DECLINE > HOLD > APPROVE
     final_decision = max((r.decision for r in matched_objs), key=lambda d: SEVERITY[d])
 
-    # Preserve evaluation order for reason_codes, deduplicated; omit NONE if fraud reason present
+    # Per official clarification: reason_codes contains reasons ONLY from matched rules
+    # whose decision equals the winning rule-engine decision (in evaluation order, deduplicated).
+    winning_objs = [r for r in matched_objs if r.decision == final_decision]
     seen_reasons: list[str] = []
-    for r in matched_objs:
+    for r in winning_objs:
         if r.reason != "NONE" and r.reason not in seen_reasons:
             seen_reasons.append(r.reason)
     if not seen_reasons:

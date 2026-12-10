@@ -1,4 +1,4 @@
-services:
+﻿services:
   - type: web
     name: night-watch-ruet-2k27
     runtime: python
@@ -8,6 +8,6 @@ services:
     healthCheckPath: /health
     envVars:
       - key: COMPILER_MODE
-        value: llm_first
+        value: hybrid
       - key: PYTHON_VERSION
         value: 3.11.11

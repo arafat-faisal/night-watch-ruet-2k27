@@ -1,4 +1,4 @@
-"""Unified 3-Layer Rule Compiler Service (Cache -> Deterministic -> Batched Gemini Fallback)."""
+﻿"""Unified 3-Layer Rule Compiler Service (Cache -> Deterministic -> Batched Gemini Fallback)."""
 from __future__ import annotations
 
 import hashlib
@@ -24,7 +24,7 @@ class RuleCompilerService:
         # Cache keyed by sha256(text) -> CompiledRule template (when/decision/reason/freeze/stop/refs/tier)
         self._cache: dict[str, CompiledRule] = {}
         # Modes: "hybrid" (default), "llm_first", "deterministic_only"
-        self.mode: str = os.getenv("COMPILER_MODE", "llm_first").strip().lower()
+        self.mode: str = os.getenv("COMPILER_MODE", "hybrid").strip().lower()
 
     @staticmethod
     def _text_hash(text: str) -> str:
@@ -55,7 +55,7 @@ class RuleCompilerService:
 
         for raw_rule in raw_ruleset["rules"]:
             if not raw_rule["enabled"]:
-                # Disabled rules are skipped completely (Rule Language §1.2)
+                # Disabled rules are skipped completely (Rule Language Â§1.2)
                 continue
 
             h = self._text_hash(raw_rule["text"])

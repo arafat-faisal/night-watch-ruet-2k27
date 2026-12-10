@@ -1,7 +1,8 @@
-"""Per-session out-of-order sequencer, anchored 1500ms gap timer, and idempotency engine."""
+﻿"""Per-session out-of-order sequencer, anchored 1500ms gap timer, and idempotency engine."""
 from __future__ import annotations
 
 import asyncio
+import copy
 import time
 from datetime import datetime
 from typing import Any
@@ -26,11 +27,11 @@ class NightWatchEngine:
     def __init__(self, compiler: RuleCompilerService | None = None) -> None:
         self.sessions: dict[str, SessionState] = {}
         self.compiler: RuleCompilerService = compiler or RuleCompilerService()
-        # Prevent duplicate concurrent SESSION_START races for the same session_id
         self._start_locks: dict[str, asyncio.Lock] = {}
 
     async def handle_event(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         t0 = time.monotonic()
+        deadline = t0 + 7.4
         # Step A: Stateless validation (400 errors NEVER mutate state or consume seq)
         ts_dt = validate_event(payload, self.sessions)
 
@@ -40,10 +41,10 @@ class NightWatchEngine:
         canon = canonical_json(payload)
 
         if etype == "SESSION_START":
-            status, body = await self._handle_session_start(session_id, payload, canon, ts_dt)
+            status, body = await self._handle_session_start(session_id, payload, canon, ts_dt, deadline)
         else:
             session = self.sessions[session_id]
-            status, body = await self._handle_session_event(session, seq, payload, canon, ts_dt)
+            status, body = await self._handle_session_event(session, seq, payload, canon, deadline)
 
         latency_ms = round((time.monotonic() - t0) * 1000, 2)
         telemetry.log(
@@ -66,74 +67,79 @@ class NightWatchEngine:
         payload: dict[str, Any],
         canon: str,
         ts_dt: datetime,
+        deadline: float,
     ) -> tuple[int, dict[str, Any]]:
         lock = self._start_locks.setdefault(session_id, asyncio.Lock())
-        async with lock:
-            if session_id in self.sessions:
-                session = self.sessions[session_id]
-                rec = session.processed.get(1)
-                if rec is not None:
-                    if rec.canonical_payload == canon:
-                        return rec.status, rec.body
-                    return 409, {"error": "PAYLOAD_MISMATCH"}
-                return 409, {"error": "STALE_SEQ"}
+        try:
+            async with lock:
+                if session_id in self.sessions:
+                    session = self.sessions[session_id]
+                    rec = session.processed.get(1)
+                    if rec is not None:
+                        if rec.canonical_payload == canon:
+                            return rec.status, rec.body
+                        return 409, {"error": "PAYLOAD_MISMATCH"}
+                    return 409, {"error": "STALE_SEQ"}
 
-            cfg = payload["config"]
-            accounts = {
-                a["account_id"]: AccountState(
-                    account_id=a["account_id"],
-                    customer_id=a["customer_id"],
-                    balance=a["balance"],
+                cfg = payload["config"]
+                accounts = {
+                    a["account_id"]: AccountState(
+                        account_id=a["account_id"],
+                        customer_id=a["customer_id"],
+                        balance=a["balance"],
+                    )
+                    for a in cfg["accounts"]
+                }
+
+                raw_rules = cfg["rules"]
+                budget_s = max(0.5, min(6.2, deadline - time.monotonic()))
+                try:
+                    compiled_rs = await self.compiler.compile_ruleset(raw_rules, timeout_budget_s=budget_s)
+                    status = 200
+                    body = _ack_response()
+                except CompilationFailedError as exc:
+                    telemetry.log("compilation_failed", session_id=session_id, seq=1, detail=str(exc))
+                    compiled_rs = CompiledRuleset(
+                        version=raw_rules["version"],
+                        default_decision=raw_rules["default"]["decision"],
+                        default_reason=raw_rules["default"]["reason"],
+                        rules=[],
+                    )
+                    status = 422
+                    body = {"error": "COMPILATION_FAILED"}
+
+                session = SessionState(
+                    session_id=session_id,
+                    night_start=cfg["night_start"],
+                    night_end=cfg["night_end"],
+                    hold_capacity_per_hour=cfg["hold_capacity_per_hour"],
+                    gap_timeout_ms=cfg["gap_timeout_ms"],
+                    accounts=accounts,
+                    ruleset=compiled_rs,
+                    next_seq=2,
                 )
-                for a in cfg["accounts"]
-            }
-
-            raw_rules = cfg["rules"]
-            try:
-                compiled_rs = await self.compiler.compile_ruleset(raw_rules)
-                status = 200
-                body = _ack_response()
-            except CompilationFailedError as exc:
-                telemetry.log("compilation_failed", session_id=session_id, seq=1, detail=str(exc))
-                # Rule Language §1.8: night still exists with config, accounts, and empty rules (default only)
-                compiled_rs = CompiledRuleset(
-                    version=raw_rules["version"],
-                    default_decision=raw_rules["default"]["decision"],
-                    default_reason=raw_rules["default"]["reason"],
-                    rules=[],
+                session.history.append(
+                    HistoryEvent(
+                        seq=1,
+                        event_type="SESSION_START",
+                        ts_epoch=int(ts_dt.timestamp()),
+                        ts_dt=ts_dt,
+                        payload=payload,
+                    )
                 )
-                status = 422
-                body = {"error": "COMPILATION_FAILED"}
-
-            session = SessionState(
-                session_id=session_id,
-                night_start=cfg["night_start"],
-                night_end=cfg["night_end"],
-                hold_capacity_per_hour=cfg["hold_capacity_per_hour"],
-                gap_timeout_ms=cfg["gap_timeout_ms"],
-                accounts=accounts,
-                ruleset=compiled_rs,
-                next_seq=2,
-            )
-            session.history.append(
-                HistoryEvent(
+                session.processed[1] = ProcessedRecord(
                     seq=1,
+                    canonical_payload=canon,
+                    status=status,
+                    body=body,
                     event_type="SESSION_START",
-                    ts_epoch=int(ts_dt.timestamp()),
-                    ts_dt=ts_dt,
                     payload=payload,
                 )
-            )
-            session.processed[1] = ProcessedRecord(
-                seq=1,
-                canonical_payload=canon,
-                status=status,
-                body=body,
-                event_type="SESSION_START",
-                payload=payload,
-            )
-            self.sessions[session_id] = session
-            return status, body
+                self.sessions[session_id] = session
+                return status, body
+        finally:
+            if not lock.locked():
+                self._start_locks.pop(session_id, None)
 
     async def _handle_session_event(
         self,
@@ -141,7 +147,7 @@ class NightWatchEngine:
         seq: int,
         payload: dict[str, Any],
         canon: str,
-        ts_dt: datetime,
+        deadline: float,
     ) -> tuple[int, dict[str, Any]]:
         # 1. Idempotency check against already processed seq
         rec = session.processed.get(seq)
@@ -233,9 +239,26 @@ class NightWatchEngine:
                 entry = session.buffer.pop(seq)
                 session.in_flight[seq] = entry
 
+                # Snapshot mutable session state for atomic rollback on unexpected failure
+                snap_accounts = copy.deepcopy(session.accounts)
+                snap_holds = copy.deepcopy(session.open_holds)
+                snap_fraud = set(session.confirmed_fraud_payees)
+                snap_counts = dict(session.hold_counts_by_hour)
+                snap_hist_len = len(session.history)
+                snap_ended = session.ended
+                snap_ruleset = session.ruleset
+
                 try:
                     status, body = await self._execute_sequenced_event(session, entry)
                 except Exception as exc:
+                    # Roll back any partial mutation cleanly
+                    session.accounts = snap_accounts
+                    session.open_holds = snap_holds
+                    session.confirmed_fraud_payees = snap_fraud
+                    session.hold_counts_by_hour = snap_counts
+                    del session.history[snap_hist_len:]
+                    session.ended = snap_ended
+                    session.ruleset = snap_ruleset
                     telemetry.log(
                         "internal_processing_error",
                         session_id=session.session_id,
@@ -275,8 +298,12 @@ class NightWatchEngine:
 
         compiled_update = None
         if etype == "RULES_UPDATE":
+            elapsed = time.monotonic() - entry.arrived_monotonic
+            budget_s = max(0.5, min(6.2, 7.2 - elapsed))
             try:
-                compiled_update = await self.compiler.compile_ruleset(payload["rules"])
+                compiled_update = await self.compiler.compile_ruleset(
+                    payload["rules"], timeout_budget_s=budget_s
+                )
             except CompilationFailedError as exc:
                 telemetry.log(
                     "compilation_failed",
@@ -284,7 +311,6 @@ class NightWatchEngine:
                     seq=entry.seq,
                     detail=str(exc),
                 )
-                # Rule Language §1.8: previous ruleset stays in force, seq turn consumed
                 return 422, {"error": "COMPILATION_FAILED"}
 
         return process_event_on_session(

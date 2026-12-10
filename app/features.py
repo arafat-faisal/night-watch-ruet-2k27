@@ -1,4 +1,4 @@
-"""Declarative engine for all 8 built-in facts and 49 historical features."""
+﻿"""Declarative engine for all 8 built-in facts and 49 historical features."""
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -126,14 +126,18 @@ def compute_builtin_fact(
         cust_id = (event_payload.get("customer") or {}).get("id")
         if cp_acc is None or cust_id is None:
             return None
-        for past in reversed(session.history):
+        best_past: Optional[HistoryEvent] = None
+        for past in session.history:
             if past.event_type != "BENEFICIARY_ADD":
                 continue
             p_cust = (past.payload.get("customer") or {}).get("id")
             p_ben = (past.payload.get("beneficiary") or {}).get("account_id")
             if p_cust == cust_id and p_ben == cp_acc:
-                return (ts_epoch - past.ts_epoch) // 60
-        return None
+                if best_past is None or (past.ts_epoch, past.seq) > (best_past.ts_epoch, best_past.seq):
+                    best_past = past
+        if best_past is None:
+            return None
+        return (ts_epoch - best_past.ts_epoch) // 60
 
     return None
 
@@ -149,10 +153,10 @@ def compute_feature(
     if curr_key is MISSING:
         return None
 
-    # Gather matching events
     if spec.agg in ("mins_since", "latest_field"):
-        # Search history in reverse seq order for latest matching earlier event
-        for past in reversed(session.history):
+        # Select matching historical event with greatest (ts_epoch, seq)
+        best_past: Optional[HistoryEvent] = None
+        for past in session.history:
             if past.event_type not in spec.event_types:
                 continue
             p_key = get_nested(past.payload, spec.key_path)
@@ -160,23 +164,23 @@ def compute_feature(
                 continue
             if not _passes_filter(past.payload, spec.filter_kind):
                 continue
-            if spec.agg == "mins_since":
-                return (ts_epoch - past.ts_epoch) // 60
-            else:
-                assert spec.value_path is not None
-                val = get_nested(past.payload, spec.value_path)
-                return None if val is MISSING else val
-        return None
+            if best_past is None or (past.ts_epoch, past.seq) > (best_past.ts_epoch, best_past.seq):
+                best_past = past
+        if best_past is None:
+            return None
+        if spec.agg == "mins_since":
+            return (ts_epoch - best_past.ts_epoch) // 60
+        assert spec.value_path is not None
+        val = get_nested(best_past.payload, spec.value_path)
+        return None if val is MISSING else val
 
     assert spec.window_mins is not None
     window_start = ts_epoch - (spec.window_mins * 60)
 
     candidates: list[dict[str, Any]] = []
-    # History is strictly ordered by increasing seq (and strictly increasing ts)
-    for past in reversed(session.history):
-        if past.ts_epoch < window_start:
-            break
-        if past.ts_epoch > ts_epoch:
+    # Scan full history without assuming strict timestamp monotonicity across seq
+    for past in session.history:
+        if past.ts_epoch < window_start or past.ts_epoch > ts_epoch:
             continue
         if past.event_type not in spec.event_types:
             continue

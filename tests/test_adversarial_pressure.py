@@ -264,3 +264,77 @@ class TestAdversarialPressure(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRedTeamRemediations(unittest.TestCase):
+    def test_non_monotonic_timestamps_and_duplicate_ids_and_keys(self):
+        from app.validator import ValidationError, parse_json_body
+
+        # 1. Duplicate JSON object key -> 400 MALFORMED_JSON
+        with self.assertRaises(ValidationError) as c1:
+            parse_json_body(b'{"a": 1, "a": 2}')
+        self.assertEqual((c1.exception.status, c1.exception.code), (400, "MALFORMED_JSON"))
+
+        async def run():
+            eng = NightWatchEngine()
+            # 2. Duplicate account_id in SESSION_START -> 400 INVALID_FIELD
+            with self.assertRaises(ValidationError) as c2:
+                await eng.handle_event({
+                    "session_id": "S-DUPACC", "seq": 1, "type": "SESSION_START",
+                    "ts": _ts(22, 0), "received_at": _ts(22, 0),
+                    "config": {
+                        "night_start": _ts(22, 0), "night_end": _ts(4, 0, day=11),
+                        "hold_capacity_per_hour": 5, "gap_timeout_ms": 1500,
+                        "accounts": [
+                            {"account_id": "A-1", "customer_id": "C-1", "balance": 10000},
+                            {"account_id": "A-1", "customer_id": "C-2", "balance": 20000},
+                        ],
+                        "rules": {"version": "V1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+                    },
+                })
+            self.assertEqual((c2.exception.status, c2.exception.code), (400, "INVALID_FIELD"))
+
+            # 3. Non-monotonic timestamps across seq 2 (22:10) and seq 3 (22:02) -> seq 4 (22:11) with 5m window still finds seq 2!
+            await eng.handle_event({
+                "session_id": "S-NONMONO", "seq": 1, "type": "SESSION_START",
+                "ts": _ts(22, 0), "received_at": _ts(22, 0),
+                "config": {
+                    "night_start": _ts(22, 0), "night_end": _ts(4, 0, day=11),
+                    "hold_capacity_per_hour": 5, "gap_timeout_ms": 1500,
+                    "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 100000}],
+                    "rules": {
+                        "version": "V1",
+                        "default": {"decision": "APPROVE", "reason": "NONE"},
+                        "rules": [{
+                            "id": "R-NM", "priority": 1, "enabled": True,
+                            "text": "If the card had 1 or more card payments in the 5 minutes before this event, hold it for the analysts as card testing, and don't check any further rules.",
+                        }],
+                    },
+                },
+            })
+            # seq 2 at 22:10
+            await eng.handle_event({
+                "session_id": "S-NONMONO", "seq": 2, "type": "CARD_TXN",
+                "ts": _ts(22, 10), "received_at": _ts(22, 10),
+                "customer": _cust(), "account_id": "A-1", "amount": 500, "card_id": "CARD-9",
+                "merchant": {"id": "M-1", "category": "FOOD", "country": "BD"}, "entry_mode": "ONLINE",
+            })
+            # seq 3 at 22:02 (earlier ts than seq 2!)
+            await eng.handle_event({
+                "session_id": "S-NONMONO", "seq": 3, "type": "CARD_TXN",
+                "ts": _ts(22, 2), "received_at": _ts(22, 10),
+                "customer": _cust(), "account_id": "A-1", "amount": 500, "card_id": "CARD-9",
+                "merchant": {"id": "M-1", "category": "FOOD", "country": "BD"}, "entry_mode": "ONLINE",
+            })
+            # seq 4 at 22:11 -> 5-minute window [22:06, 22:11] must NOT break at seq 3 (22:02) and MUST count seq 2 (22:10)!
+            st4, b4 = await eng.handle_event({
+                "session_id": "S-NONMONO", "seq": 4, "type": "CARD_TXN",
+                "ts": _ts(22, 11), "received_at": _ts(22, 11),
+                "customer": _cust(), "account_id": "A-1", "amount": 500, "card_id": "CARD-9",
+                "merchant": {"id": "M-1", "category": "FOOD", "country": "BD"}, "entry_mode": "ONLINE",
+            })
+            self.assertEqual(st4, 200)
+            self.assertEqual(b4["facts"]["f.card_cnt_5m"], 1)
+            self.assertEqual(b4["decision"], "HOLD")
+
+        asyncio.run(run())
